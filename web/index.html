@@ -5,11 +5,11 @@
 <form id="sign"><label>Khóa truy cập<input type="password" id="key" autocomplete="current-password" required></label><button class="primary">Mở thư viện</button></form></section>
 <div id="desk" hidden><nav aria-label="Chế độ"><button id="tabplay" aria-pressed="true">Nghe tiếp</button><button id="tabsync" aria-pressed="false">Đồng bộ thư viện</button></nav>
 <section id="play"><h1>Nghe tiếp</h1><p>Lưu bản thu và mốc thời gian để mở trên dịch vụ khác.</p>
-<button id="capture">Lấy bài từ Spotify</button><form id="marker"><div class="grid"><label>Tên bài<input id="title" required></label><label>Nghệ sĩ<input id="artist"></label></div>
+<form id="discover"><label>Liên kết bài hát<input id="share" type="url" required placeholder="https://…"></label><button>Tìm trên bốn dịch vụ</button><p>Gửi liên kết bài hát đến Songlink để tìm bản tương ứng. Kiểm tra kết quả rồi lưu mốc nghe.</p></form><button id="capture">Lấy bài từ Spotify</button><form id="marker"><div class="grid"><label>Tên bài<input id="title" required></label><label>Nghệ sĩ<input id="artist"></label></div>
 <div class="grid"><label>Vị trí (phút:giây)<input id="time" value="0:00" required pattern="[0-9]+:[0-5][0-9]"></label><label>ISRC nếu biết<input id="isrc" maxlength="12"></label></div>
 <button class="primary">Lưu mốc nghe</button></form><div id="destinations"></div></section>
 <section id="sync" hidden><h1>Đồng bộ thư viện</h1><p>Chọn bộ sưu tập, xem các bản ghép rồi xác nhận ghi vào tài khoản đích.</p>
-<div id="services"></div><form id="transfer"><div class="grid"><label>Dịch vụ nguồn<select id="source"></select></label><label>Dịch vụ đích<select id="target"></select></label></div>
+<div id="services"></div><div class="actions" id="accounts"></div><form id="transfer"><div class="grid"><label>Dịch vụ nguồn<select id="source"></select></label><label>Dịch vụ đích<select id="target"></select></label></div>
 <label>Bộ sưu tập<select id="kind"><option value="playlist">Playlist của tôi</option><option value="likes">Bài hát yêu thích</option><option value="artists">Nghệ sĩ yêu thích</option></select></label>
 <p id="channel" hidden>YouTube dùng lượt thích video và đăng ký kênh. Hãy kiểm tra từng kênh trước khi chuyển.</p>
 <div class="grid" id="ids"><label>ID playlist nguồn<input id="fromid" required></label><label>ID playlist đích<input id="toid" required></label></div>
