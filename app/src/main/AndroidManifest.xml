@@ -1,0 +1,21 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <queries>
+        <package android:name="com.spotify.music"/>
+        <package android:name="com.apple.android.music"/>
+        <package android:name="com.aspiro.tidal"/>
+        <package android:name="com.google.android.apps.youtube.music"/>
+    </queries>
+    <application android:label="Seamless Music" android:allowBackup="false" android:theme="@android:style/Theme.Material.Light.NoActionBar">
+        <activity android:name=".MainActivity" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/>
+            </intent-filter>
+        </activity>
+        <service android:name=".Sessions" android:exported="false"
+            android:label="Seamless Music" android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter><action android:name="android.service.notification.NotificationListenerService"/></intent-filter>
+            <meta-data android:name="android.service.notification.default_filter_types" android:value="0"/>
+        </service>
+    </application>
+</manifest>
