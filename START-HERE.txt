@@ -1,0 +1,50 @@
+SEAMLESS MUSIC   /   0.2.0
+Máy chủ Linux x86-64 · glibc 2.34 trở lên
+
+BOTKEEP VỚI NODE 22+
+1. Giải nén các tệp ở thư mục gốc của một máy chủ riêng cho Seamless Music.
+   Chọn start.mjs hoặc npm start. Không cần tải gói npm hay biên dịch Rust.
+2. Đặt APP_KEY bằng khóa ngẫu nhiên riêng dài ít nhất 24 ký tự.
+   Dùng biến môi trường của máy chủ hoặc tệp .env riêng. Không chia sẻ khóa.
+   Dùng DATA_DIR=./data và giữ thư mục này qua các lần khởi động.
+   Nếu panel cấp SERVER_PORT, trình khởi chạy tự sử dụng cổng đó.
+   Nếu không, đặt PORT theo cổng được cấp.
+3. Đặt PUBLIC_URL bằng địa chỉ HTTPS của ứng dụng, không kèm đường dẫn.
+   Đăng ký URL chuyển hướng ở nhà cung cấp dịch vụ bằng địa chỉ đó nối
+   với /oauth/callback. Chỉ cấu hình những dịch vụ bạn dùng.
+
+   Spotify       SPOTIFY_CLIENT_ID và SPOTIFY_CLIENT_SECRET nếu có
+   Google        GOOGLE_CLIENT_ID và GOOGLE_CLIENT_SECRET
+                 Bật YouTube Data API v3 trong dự án Google.
+   TIDAL         TIDAL_CLIENT_ID và TIDAL_CLIENT_SECRET nếu có
+   Apple Music   APPLE_DEVELOPER_TOKEN và APPLE_USER_TOKEN
+   Tùy chọn      MUSIC_MARKET=VN
+
+4. Khởi động. Mở trang HTTPS, nhập APP_KEY, chọn Kết nối và đăng nhập.
+   Chọn Kiểm tra lại sau khi đăng nhập. /healthz trả ok nếu máy chủ đã chạy.
+
+CHUYỂN CẢ THƯ VIỆN
+Chuyển nhạc → Tất cả → chọn nguồn và đích → Nhập tất cả.
+Bài yêu thích đã được chọn sẵn. Bạn có thể đóng trình duyệt khi hàng đợi
+đã xuất hiện. Giữ máy chủ hoạt động. Mở Hoạt động để theo dõi.
+
+Mỗi playlist được sao chép sang một playlist mới. Không bấm nhập lại sau
+khi đã hoàn tất nếu không muốn tạo thêm bản sao. Bài chưa xác định nằm
+trong Hoạt động → Bài cần ghép. Các bài bạn ghép sau sẽ được thêm vào cuối.
+Nếu muốn giữ chính xác vị trí của cả bài chưa ghép, dùng Playlist → Xem trước.
+Chọn Lưu lịch trên một playlist đã chuyển trọn vẹn để tự thêm bài mới.
+
+Máy chủ tôn trọng quyền truy cập và hạn mức của từng dịch vụ. Khi có yêu cầu
+chờ ngắn, hàng đợi sẽ thử lại có giới hạn. Nếu Spotify hết hạn mức, chọn
+Tiếp tục sau thời gian được báo. Đừng xóa dữ liệu để thử lại. Nếu việc tạo
+playlist bị gián đoạn, kiểm tra bên đích và gắn playlist đã có để tránh trùng.
+
+Chỉ dùng với tài khoản cá nhân. Người có APP_KEY có thể thao tác trên tài
+khoản của bạn. Giữ bí mật thư mục data vì cơ sở dữ liệu chứa token không
+mã hóa. Hãy dùng một thư mục dữ liệu riêng cho mỗi bộ tài khoản.
+
+LINUX KHÔNG DÙNG NODE
+Đặt APP_KEY và các biến khác trong môi trường rồi chạy
+  chmod +x seamless-music
+  HOST=127.0.0.1 PORT=8080 ./seamless-music
+Mở http://127.0.0.1:8080 khi thử cục bộ. Tệp thực thi Rust không tự đọc .env.
