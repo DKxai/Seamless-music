@@ -1,10 +1,15 @@
 [package]
 name = "seamless-music"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 publish = false
 
 [dependencies]
+csv = "1"
+futures-util = "0.3"
+regex = "1"
+unicode-normalization = "0.1"
+unicode-casefold = "0.2"
 axum = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 rusqlite = { version = "0.32", features = ["bundled"] }

@@ -53,6 +53,7 @@ pub fn parse(input: &str) -> Result<(Service, String)> {
 }
 pub fn canonical(s: Service, id: &str) -> String {
     match s {
+        Service::File => unreachable!("CSV items have no provider URL"),
         Service::Spotify => format!("https://open.spotify.com/track/{id}"),
         Service::Apple => format!("https://music.apple.com/song/{id}"),
         Service::Tidal => format!("https://tidal.com/browse/track/{id}"),

@@ -1,10 +1,15 @@
 use crate::model::*;
 use reqwest::{Client, Method};
+use seamless_music::{catalog_match, Candidate, Match, PreparedTrack};
 use serde_json::{json, Value};
 use std::{env, time::Duration};
 use url::Url;
 
+#[cfg(test)]
+pub type Mock = Box<dyn Fn(Service, Method, &Url, Option<Value>) -> Result<Value>>;
 pub struct Api {
+    #[cfg(test)]
+    pub mock: Option<Mock>,
     pub(crate) client: Client,
     pub(crate) market: String,
     pub auth: crate::auth::Auth,
@@ -19,6 +24,98 @@ fn txt(v: &Value, path: &str) -> String {
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_owned()
+}
+fn number(v: &Value, path: &str) -> Option<u32> {
+    v.pointer(path)?.as_u64()?.try_into().ok()
+}
+fn tidal_resource<'a>(v: &'a Value, y: &'a Value) -> &'a Value {
+    v["included"]
+        .as_array()
+        .and_then(|arr| {
+            arr.iter()
+                .find(|x| x["type"] == y["type"] && x["id"] == y["id"])
+        })
+        .unwrap_or(y)
+}
+fn tidal_artist(v: &Value, t: &Value) -> String {
+    t["relationships"]["artists"]["data"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|artist| {
+            tidal_resource(v, artist)
+                .pointer("/attributes/name")?
+                .as_str()
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+fn quota_key(method: &Method, u: &Url) -> String {
+    let path = if u.path().starts_with("/v1/playlists/") {
+        "/v1/playlists/{id}/items"
+    } else {
+        u.path()
+    };
+    format!("spotify:{method}:{path}")
+}
+fn spotify_item(t: &Value) -> Item {
+    let artist = t["artists"]
+        .as_array()
+        .map(|names| {
+            names
+                .iter()
+                .filter_map(|n| n["name"].as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .unwrap_or_default();
+    Item {
+        id: if t["type"] == "track" && t["is_playable"] != false {
+            txt(t, "/id")
+        } else {
+            String::new()
+        },
+        title: txt(t, "/name"),
+        artist,
+        isrc: txt(t, "/external_ids/isrc"),
+        duration_ms: number(t, "/duration_ms"),
+    }
+}
+fn iso_duration(value: &str) -> Option<u32> {
+    let mut digits = String::new();
+    let mut seconds = 0u32;
+    for c in value.strip_prefix("PT")?.chars() {
+        if c.is_ascii_digit() {
+            digits.push(c);
+        } else {
+            let factor = match c {
+                'H' => 3600,
+                'M' => 60,
+                'S' => 1,
+                _ => return None,
+            };
+            seconds = seconds.checked_add(digits.parse::<u32>().ok()?.checked_mul(factor)?)?;
+            digits.clear();
+        }
+    }
+    if !digits.is_empty() || seconds == 0 {
+        return None;
+    }
+    seconds.checked_mul(1000)
+}
+fn youtube_item(id: String, title: String, artist: String, duration_ms: Option<u32>) -> Item {
+    let artist = artist.strip_suffix(" - Topic").unwrap_or(&artist);
+    let title = title
+        .strip_prefix(artist)
+        .and_then(|s| s.strip_prefix(" - "))
+        .unwrap_or(&title);
+    Item {
+        id,
+        title: title.to_owned(),
+        artist: artist.to_owned(),
+        isrc: String::new(),
+        duration_ms,
+    }
 }
 fn env_token(key: &str) -> Result<String> {
     env::var(key)
@@ -55,10 +152,15 @@ impl Api {
             .build()
             .unwrap();
         Ok(Self {
+            #[cfg(test)]
+            mock: None,
             auth: crate::auth::Auth::new(dir, client.clone())?,
             client,
             market: env::var("MUSIC_MARKET").unwrap_or_else(|_| "VN".into()),
         })
+    }
+    pub fn creation_blocked(&self, s: Service) -> Result<bool> {
+        Ok(s == Service::Spotify && self.auth.remaining_key("spotify:POST:/v1/me/playlists")? > 0)
     }
     async fn request(
         &self,
@@ -68,6 +170,19 @@ impl Api {
         body: Option<Value>,
     ) -> Result<Value> {
         self.auth.wait(s)?;
+        let quota = quota_key(&method, &u);
+        if s == Service::Spotify {
+            let wait = self.auth.remaining_key(&quota)?;
+            if wait > 0 {
+                return fail(&format!(
+                    "Spotify đã hết hạn mức cho thao tác này. Tiếp tục sau {wait} giây."
+                ));
+            }
+        }
+        #[cfg(test)]
+        if let Some(mock) = &self.mock {
+            return mock(s, method, &u, body);
+        }
         let token = self.auth.token(s).await?;
         let mut request = self.client.request(method, u).bearer_auth(token);
         if s == Service::Apple {
@@ -93,7 +208,19 @@ impl Api {
                     .get("retry-after")
                     .and_then(|h| h.to_str().ok())
                     .and_then(|s| s.parse::<i64>().ok())
-                    .unwrap_or(60);
+                    .unwrap_or(60)
+                    .max(1);
+                if s == Service::Spotify {
+                    let error = res.json::<Value>().await.unwrap_or_default();
+                    if error["error"]["reason"] == "QUOTA_EXCEEDED"
+                        || error["reason"] == "QUOTA_EXCEEDED"
+                    {
+                        self.auth.defer_key(&quota, wait)?;
+                        return fail(&format!(
+                            "Spotify đã hết hạn mức cho thao tác này. Tiếp tục sau {wait} giây."
+                        ));
+                    }
+                }
                 self.auth.defer(s, wait)?;
                 return Err(Error(format!(
                     "{} yêu cầu chờ {wait} giây. Tiến độ đã lưu.",
@@ -141,6 +268,7 @@ impl Api {
     fn first(&self, s: Service, kind: Kind, id: &str) -> Url {
         use Kind::*;
         match s {
+            Service::File => unreachable!("file playlists use SQLite"),
             Service::Spotify => match kind {
                 Playlist => url(s, &format!("/v1/playlists/{id}/items"), &[("limit", "50")]),
                 Likes => url(s, "/v1/me/tracks", &[("limit", "50")]),
@@ -173,11 +301,18 @@ impl Api {
                     Likes => "userCollectionTracks/me".into(),
                     Artists => "userCollectionArtists/me".into(),
                 };
-                url(
-                    s,
-                    &format!("/v2/{path}/relationships/items"),
-                    &[("countryCode", &self.market), ("include", "items")],
-                )
+                let mut params = vec![(
+                    "include",
+                    if kind == Artists {
+                        "items"
+                    } else {
+                        "items,items.artists"
+                    },
+                )];
+                if kind == Playlist {
+                    params.push(("countryCode", self.market.as_str()));
+                }
+                url(s, &format!("/v2/{path}/relationships/items"), &params)
             }
             Service::Youtube => match kind {
                 Playlist => url(
@@ -212,6 +347,7 @@ impl Api {
         kind: Kind,
         id: &str,
         cursor: Option<&str>,
+        enrich: bool,
     ) -> Result<Page> {
         let first = self.first(s, kind, id);
         let u = match cursor {
@@ -233,25 +369,19 @@ impl Api {
             .ok_or_else(|| Error("Thiếu danh sách trong phản hồi API.".into()))?
         {
             let item = match s {
-                Service::Spotify => {
-                    let t = if kind == Kind::Artists {
-                        x
-                    } else {
-                        x.get("item")
-                            .or_else(|| x.get("track"))
-                            .unwrap_or(&Value::Null)
-                    };
-                    Item {
-                        id: if kind == Kind::Artists || t["type"] == "track" {
-                            txt(t, "/id")
-                        } else {
-                            String::new()
-                        },
-                        title: txt(t, "/name"),
-                        artist: txt(t, "/artists/0/name"),
-                        isrc: txt(t, "/external_ids/isrc"),
-                    }
-                }
+                Service::File => unreachable!("file playlists use SQLite"),
+                Service::Spotify if kind == Kind::Artists => Item {
+                    id: txt(x, "/id"),
+                    title: txt(x, "/name"),
+                    artist: String::new(),
+                    isrc: String::new(),
+                    duration_ms: None,
+                },
+                Service::Spotify => spotify_item(
+                    x.get("item")
+                        .or_else(|| x.get("track"))
+                        .unwrap_or(&Value::Null),
+                ),
                 Service::Apple => {
                     let cat = &x["relationships"]["catalog"]["data"][0];
                     if kind != Kind::Playlist {
@@ -261,20 +391,30 @@ impl Api {
                         match fav.and_then(Value::as_bool) { Some(false)=>continue, Some(true)=>(), None=>return fail("Apple thiếu trạng thái yêu thích. Với bài hát, chọn playlist Favorite Songs để chuyển.") }
                     }
                     Item {
-                        id: txt(cat, "/id"),
+                        id: cat["id"]
+                            .as_str()
+                            .or_else(|| {
+                                x.pointer("/attributes/playParams/catalogId")
+                                    .and_then(Value::as_str)
+                            })
+                            .or_else(|| {
+                                if x["type"] == "songs" {
+                                    x["id"].as_str()
+                                } else {
+                                    None
+                                }
+                            })
+                            .unwrap_or_default()
+                            .to_owned(),
                         title: txt(x, "/attributes/name"),
                         artist: txt(x, "/attributes/artistName"),
                         isrc: txt(cat, "/attributes/isrc"),
+                        duration_ms: number(x, "/attributes/durationInMillis")
+                            .or_else(|| number(cat, "/attributes/durationInMillis")),
                     }
                 }
                 Service::Tidal => {
-                    let t = v["included"]
-                        .as_array()
-                        .and_then(|arr| {
-                            arr.iter()
-                                .find(|e| e["type"] == x["type"] && e["id"] == x["id"])
-                        })
-                        .unwrap_or(x);
+                    let t = tidal_resource(&v, x);
                     let expected = if kind == Kind::Artists {
                         "artists"
                     } else {
@@ -294,8 +434,9 @@ impl Api {
                                 "/attributes/title"
                             },
                         ),
-                        artist: String::new(),
+                        artist: tidal_artist(&v, t),
                         isrc: txt(t, "/attributes/isrc"),
+                        duration_ms: iso_duration(&txt(t, "/attributes/duration")),
                     }
                 }
                 Service::Youtube => Item {
@@ -310,9 +451,20 @@ impl Api {
                     title: txt(x, "/snippet/title"),
                     artist: txt(x, "/snippet/videoOwnerChannelTitle"),
                     isrc: String::new(),
+                    duration_ms: None,
                 },
             };
             items.push(item);
+        }
+        if enrich && s == Service::Youtube && kind != Kind::Artists && !items.is_empty() {
+            let details = self
+                .youtube_details(items.iter().map(|item| item.id.as_str()))
+                .await?;
+            for item in &mut items {
+                if let Some(track) = details.iter().find(|track| track.id == item.id) {
+                    *item = track.clone();
+                }
+            }
         }
         let next = if s == Service::Youtube {
             v["nextPageToken"].as_str().map(|t| {
@@ -333,63 +485,312 @@ impl Api {
         };
         Ok(Page { items, next })
     }
-    pub async fn resolve(&self, target: Service, item: &Item) -> Result<Option<String>> {
-        let code = item.isrc.to_ascii_uppercase();
-        if code.len() != 12 || !code.bytes().all(|b| b.is_ascii_alphanumeric()) {
-            return Ok(None);
+    async fn youtube_details<'a>(&self, ids: impl Iterator<Item = &'a str>) -> Result<Vec<Item>> {
+        let ids = ids.filter(|id| valid_id(id)).collect::<Vec<_>>().join(",");
+        if ids.is_empty() {
+            return Ok(Vec::new());
         }
-        let u = match target {
-            Service::Youtube => return Ok(None),
-            Service::Apple => url(
-                target,
-                &format!("/v1/catalog/{}/songs", self.market.to_lowercase()),
-                &[("filter[isrc]", &code)],
-            ),
-            Service::Spotify => url(
-                target,
-                "/v1/search",
+        let s = Service::Youtube;
+        let v = self
+            .request(
+                s,
+                Method::GET,
+                url(
+                    s,
+                    "/youtube/v3/videos",
+                    &[("part", "snippet,contentDetails"), ("id", &ids)],
+                ),
+                None,
+            )
+            .await?;
+        Ok(v["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|x| {
+                youtube_item(
+                    txt(x, "/id"),
+                    txt(x, "/snippet/title"),
+                    txt(x, "/snippet/channelTitle"),
+                    iso_duration(&txt(x, "/contentDetails/duration")),
+                )
+            })
+            .collect())
+    }
+    pub async fn candidates(
+        &self,
+        target: Service,
+        item: &Item,
+        isrc_only: bool,
+    ) -> Result<Vec<Item>> {
+        let code = item.isrc.replace('-', "").to_ascii_uppercase();
+        let has_code = code.len() == 12 && code.bytes().all(|b| b.is_ascii_alphanumeric());
+        if target == Service::File || (isrc_only && (!has_code || target == Service::Youtube)) {
+            return Ok(Vec::new());
+        }
+        let title = seamless_music::catalog_title(&item.title);
+        if !isrc_only && title.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        let query = format!("{title} {}", item.artist);
+        let s = target;
+        let u = match s {
+            Service::Spotify => {
+                let q = if isrc_only {
+                    format!("isrc:{code}")
+                } else {
+                    query
+                };
+                url(
+                    s,
+                    "/v1/search",
+                    &[
+                        ("q", &q),
+                        ("type", "track"),
+                        ("limit", "10"),
+                        ("market", &self.market),
+                    ],
+                )
+            }
+            Service::Apple => {
+                let catalog = format!("/v1/catalog/{}", self.market.to_lowercase());
+                if isrc_only {
+                    url(s, &format!("{catalog}/songs"), &[("filter[isrc]", &code)])
+                } else {
+                    url(
+                        s,
+                        &format!("{catalog}/search"),
+                        &[("term", &query), ("types", "songs"), ("limit", "10")],
+                    )
+                }
+            }
+            Service::Tidal if isrc_only => url(
+                s,
+                "/v2/tracks",
                 &[
-                    ("q", &format!("isrc:{code}")),
-                    ("type", "track"),
-                    ("limit", "10"),
-                    ("market", &self.market),
+                    ("filter[isrc]", &code),
+                    ("countryCode", &self.market),
+                    ("include", "artists"),
                 ],
             ),
-            Service::Tidal => url(
-                target,
-                "/v2/tracks",
-                &[("filter[isrc]", &code), ("countryCode", &self.market)],
+            Service::Tidal => {
+                let mut u = url(
+                    s,
+                    "/v2/searchResults",
+                    &[
+                        ("countryCode", &self.market),
+                        ("include", "tracks,tracks.artists"),
+                    ],
+                );
+                u.path_segments_mut().unwrap().push(query.trim());
+                u
+            }
+            Service::Youtube => url(
+                s,
+                "/youtube/v3/search",
+                &[
+                    ("part", "snippet"),
+                    ("type", "video"),
+                    ("videoCategoryId", "10"),
+                    ("q", &query),
+                    ("maxResults", "8"),
+                    ("regionCode", &self.market),
+                ],
+            ),
+            Service::File => unreachable!(),
+        };
+        let v = self.request(s, Method::GET, u, None).await?;
+        if s == Service::Youtube {
+            return self
+                .youtube_details(
+                    v["items"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|x| x.pointer("/id/videoId")?.as_str()),
+                )
+                .await;
+        }
+        let data = match (s, isrc_only) {
+            (Service::Spotify, _) => &v["tracks"]["items"],
+            (Service::Apple, false) => &v["results"]["songs"]["data"],
+            (Service::Tidal, false) => &v["included"],
+            _ => &v["data"],
+        };
+        Ok(data
+            .as_array()
+            .into_iter()
+            .flatten()
+            .take(20)
+            .filter_map(|x| {
+                let track = match s {
+                    Service::Spotify => spotify_item(x),
+                    Service::Tidal if x["type"] != "tracks" => return None,
+                    Service::Tidal => Item {
+                        id: txt(x, "/id"),
+                        title: txt(x, "/attributes/title"),
+                        isrc: txt(x, "/attributes/isrc"),
+                        artist: tidal_artist(&v, x),
+                        duration_ms: iso_duration(&txt(x, "/attributes/duration")),
+                    },
+                    _ => Item {
+                        id: txt(x, "/id"),
+                        title: txt(x, "/attributes/name"),
+                        artist: txt(x, "/attributes/artistName"),
+                        isrc: txt(x, "/attributes/isrc"),
+                        duration_ms: number(x, "/attributes/durationInMillis"),
+                    },
+                };
+                valid_id(&track.id).then_some(track)
+            })
+            .collect())
+    }
+    pub async fn match_item(
+        &self,
+        target: Service,
+        item: &Item,
+    ) -> Result<(Option<String>, Vec<Item>)> {
+        let source = PreparedTrack::new(item.recording());
+        let mut hits = self.candidates(target, item, true).await?;
+        let selection = |hits: &[Item]| match catalog_match(
+            &source,
+            hits.iter().map(|t| Candidate {
+                id: &t.id,
+                track: t.recording(),
+            }),
+        ) {
+            Match::Found { id, .. } => Some(id.to_owned()),
+            _ => None,
+        };
+        if let Some(id) = selection(&hits) {
+            return Ok((Some(id), hits));
+        }
+        // Conflicting ISRC results remain in the review set when metadata search also finds them.
+        for candidate in self.candidates(target, item, false).await? {
+            if !hits.iter().any(|t| t.id == candidate.id) {
+                hits.push(candidate);
+            }
+        }
+        let selected = selection(&hits);
+        Ok((selected, hits))
+    }
+    pub async fn resolve(&self, target: Service, item: &Item) -> Result<Option<String>> {
+        self.match_item(target, item).await.map(|(id, _)| id)
+    }
+    pub async fn playlists(&self, s: Service, cursor: Option<&str>) -> Result<Value> {
+        if s == Service::Tidal {
+            // The flat collection contains saved lists. Also scan owned lists and
+            // deduplicate by provider ID when they appear in both result sets.
+            let saved = cursor.is_some_and(|c| c.starts_with("saved:"));
+            let u = match cursor {
+                None => url(
+                    s,
+                    "/v2/playlists",
+                    &[("filter[owners.id]", "me"), ("countryCode", &self.market)],
+                ),
+                Some("saved:") => url(
+                    s,
+                    "/v2/userCollectionPlaylists/me/relationships/items",
+                    &[("collectionView", "FLAT"), ("include", "items")],
+                ),
+                Some(c) => checked(s, c.strip_prefix("saved:").unwrap_or(c))?,
+            };
+            let page = self.request(s, Method::GET, u, None).await?;
+            let items:Vec<_>=page["data"].as_array().ok_or_else(||Error("TIDAL thiếu danh sách playlist.".into()))?
+              .iter().filter(|x|x["type"]=="playlists").map(|x|{
+                let t=tidal_resource(&page,x);
+                json!({"id":x["id"],"name":txt(t,"/attributes/name"),"total":number(t,"/attributes/numberOfItems")})
+              }).collect();
+            let next = page["links"]["next"]
+                .as_str()
+                .or_else(|| page["links"]["next"]["href"].as_str());
+            let next = match next {
+                Some(n) => Some(format!("{}{n}", if saved { "saved:" } else { "" })),
+                None if !saved => Some("saved:".into()),
+                None => None,
+            };
+            return Ok(json!({"items":items,"next":next}));
+        }
+        let first = match s {
+            Service::Spotify => url(s, "/v1/me/playlists", &[("limit", "50")]),
+            Service::Apple => url(s, "/v1/me/library/playlists", &[("limit", "50")]),
+            Service::Youtube => url(
+                s,
+                "/youtube/v3/playlists",
+                &[
+                    ("part", "snippet,contentDetails"),
+                    ("mine", "true"),
+                    ("maxResults", "50"),
+                ],
+            ),
+            _ => return fail("Dùng liên kết hoặc ID playlist cho dịch vụ này."),
+        };
+        let u = match cursor {
+            Some(c) if s == Service::Youtube => {
+                let mut u = first;
+                u.query_pairs_mut().append_pair("pageToken", c);
+                u
+            }
+            Some(c) => checked(s, c)?,
+            None => first,
+        };
+        let v = self.request(s, Method::GET, u, None).await?;
+        let (path, title, total, next) = match s {
+            Service::Spotify => ("/items", "/name", "/items/total", "/next"),
+            Service::Apple => (
+                "/data",
+                "/attributes/name",
+                "/attributes/trackCount",
+                "/next",
+            ),
+            _ => (
+                "/items",
+                "/snippet/title",
+                "/contentDetails/itemCount",
+                "/nextPageToken",
             ),
         };
-        let v = self.request(target, Method::GET, u, None).await?;
-        let data = if target == Service::Spotify {
-            &v["tracks"]["items"]
-        } else {
-            &v["data"]
+        let items: Vec<_> = v
+            .pointer(path)
+            .and_then(Value::as_array).ok_or_else(||Error("Dịch vụ không trả danh sách playlist.".into()))?
+            .iter()
+            .filter_map(|x| {
+                let id = txt(x, "/id");
+                valid_id(&id).then(|| json!({"id":id,"name":txt(x,title),"total":number(x,total).or_else(||number(x,"/tracks/total"))}))
+            })
+            .collect();
+        Ok(json!({"items":items,"next":v.pointer(next).and_then(Value::as_str)}))
+    }
+    pub async fn new_playlist(&self, s: Service, name: &str) -> Result<String> {
+        let (u, body, path) = match s {
+            Service::Spotify => (
+                url(s, "/v1/me/playlists", &[]),
+                json!({"name":name,"public":false}),
+                "/id",
+            ),
+            Service::Apple => (
+                url(s, "/v1/me/library/playlists", &[]),
+                json!({"attributes":{"name":name}}),
+                "/data/0/id",
+            ),
+            Service::Youtube => (
+                url(s, "/youtube/v3/playlists", &[("part", "snippet,status")]),
+                json!({"snippet":{"title":name},"status":{"privacyStatus":"private"}}),
+                "/id",
+            ),
+            Service::Tidal => (
+                url(s, "/v2/playlists", &[]),
+                json!({"data":{"type":"playlists","attributes":{"name":name,"accessType":"UNLISTED"}}}),
+                "/data/id",
+            ),
+            _ => return fail("Hãy tạo playlist đích trong dịch vụ rồi dán liên kết."),
         };
-        let arr = data
-            .as_array()
-            .ok_or_else(|| Error("Thiếu kết quả tìm kiếm.".into()))?;
-        let mut hits = arr.iter().filter(|x| {
-            txt(
-                x,
-                if target == Service::Spotify {
-                    "/external_ids/isrc"
-                } else {
-                    "/attributes/isrc"
-                },
-            )
-            .eq_ignore_ascii_case(&code)
-        });
-        let first = hits
-            .next()
-            .and_then(|x| x["id"].as_str())
-            .filter(|id| valid_id(id));
-        Ok(if hits.next().is_none() {
-            first.map(str::to_owned)
-        } else {
-            None
-        })
+        let v = self.request(s, Method::POST, u, Some(body)).await?;
+        let id = txt(&v, path);
+        if !valid_id(&id) {
+            return fail("Dịch vụ không trả ID playlist. Kiểm tra thư viện trước khi tạo lại.");
+        }
+        Ok(id)
     }
     pub async fn add(&self, s: Service, kind: Kind, playlist: &str, ids: &[String]) -> Result<()> {
         if ids.is_empty() || ids.iter().any(|id| !valid_id(id)) {
@@ -399,6 +800,7 @@ impl Api {
         let artists = kind == Kind::Artists;
         let playlist_op = kind == Kind::Playlist;
         let (method, u, body) = match s {
+            Service::File => return fail("CSV chỉ dùng làm nguồn."),
             Service::Spotify => {
                 let uris: Vec<_> = ids
                     .iter()

@@ -1,0 +1,10 @@
+{
+  "name": "seamless-music-server",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node start.mjs --check",
+    "start": "node start.mjs"
+  }
+}

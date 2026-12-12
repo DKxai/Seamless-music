@@ -1,8 +1,13 @@
 mod auth;
+mod bulk;
 mod engine;
+mod library;
 mod links;
 mod model;
 mod provider;
+mod schedule;
+#[cfg(test)]
+mod transfer_tests;
 use axum::{
     body::Body,
     extract::{DefaultBodyLimit, Query, Request, State},
@@ -25,6 +30,7 @@ type Message = (Command, oneshot::Sender<Result<Value>>);
 struct App {
     secret: Arc<String>,
     tx: mpsc::Sender<Message>,
+    ui: mpsc::Sender<Message>,
 }
 #[derive(serde::Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -49,7 +55,65 @@ enum Command {
         id: String,
         seconds: u32,
     },
-    Status,
+    Status {
+        before: Option<i64>,
+    },
+    Playlists {
+        service: Service,
+        cursor: Option<String>,
+    },
+    #[serde(skip)]
+    Import {
+        name: String,
+        body: axum::body::Bytes,
+    },
+    Export {
+        id: i64,
+        #[serde(default)]
+        after: i64,
+    },
+    ImportAll {
+        source: Service,
+        target: Service,
+        likes: bool,
+    },
+    Inbox {
+        #[serde(default)]
+        offset: i64,
+    },
+    Preview {
+        #[serde(default)]
+        auto: bool,
+        routes: Vec<Route>,
+    },
+    Approve {
+        ids: Vec<i64>,
+    },
+    Skip {
+        id: i64,
+        seq: Option<i64>,
+        #[serde(default)]
+        undo: bool,
+    },
+    Attach {
+        id: i64,
+        to_id: String,
+    },
+    Cancel {
+        id: i64,
+    },
+    Schedule {
+        id: i64,
+        hours: i64,
+    },
+    Schedules,
+    Enable {
+        id: i64,
+        enabled: bool,
+    },
+    SyncNow {
+        id: i64,
+    },
     Create {
         route: Route,
     },
@@ -98,14 +162,24 @@ async fn run(db: &mut Connection, api: &Api, c: Command) -> Result<Value> {
         }
         Command::Resume { id } => {
             let (_, s, _) = engine::state(db, id)?;
-            if !["read", "match", "check", "apply", "verify", "recheck"].contains(&s.as_str()) {
+            if bulk::control(db, id, "resume")? {
+                return Ok(json!({}));
+            }
+            if ![
+                "read", "match", "create", "check", "apply", "verify", "recheck",
+            ]
+            .contains(&s.as_str())
+            {
                 return fail("Lần chuyển đang chờ duyệt.");
             }
+            db.execute("DELETE FROM retries WHERE job=?", [id])?;
             db.execute("INSERT OR IGNORE INTO queue VALUES(?,0)", [id])?;
             Ok(json!({}))
         }
         Command::Pause { id } => {
-            db.execute("DELETE FROM queue WHERE job=?", [id])?;
+            if !bulk::control(db, id, "pause")? {
+                engine::pause(db, id)?;
+            }
             Ok(json!({}))
         }
         Command::Connect { service } => Ok(json!({"url":api.auth.begin(service)?})),
@@ -113,22 +187,96 @@ async fn run(db: &mut Connection, api: &Api, c: Command) -> Result<Value> {
             api.auth.finish(&state, &code).await?;
             Ok(Value::Null)
         }
-        Command::Status => {
-            let mut stmt =
-                db.prepare("SELECT id,route,stage FROM jobs ORDER BY id DESC LIMIT 25")?;
-            let mut jobs = Vec::new();
-            for row in stmt.query_map([], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                ))
-            })? {
-                let (id, r, stage) = row?;
-                jobs.push(
-                    json!({"id":id,"route":serde_json::from_str::<Route>(&r)?,"stage":stage}),
-                );
+        Command::Playlists { service, cursor } => {
+            if service == Service::File {
+                library::playlists(db, cursor.as_deref())
+            } else {
+                api.playlists(service, cursor.as_deref()).await
             }
+        }
+        Command::Import { name, body } => library::import(db, &name, &body),
+        Command::Export { id, after } => engine::export(db, id, after.max(0)),
+        Command::Inbox { offset } => bulk::inbox(db, offset.max(0)),
+        Command::ImportAll {
+            source,
+            target,
+            likes,
+        } => {
+            if !api.auth.configured(source) || !api.auth.configured(target) {
+                return fail("Kết nối nguồn và đích trước khi nhập toàn bộ.");
+            }
+            bulk::start(db, source, target, likes)
+        }
+        Command::Preview { routes, auto } => {
+            if routes.is_empty() {
+                return fail("Chọn ít nhất một playlist.");
+            }
+            let tx = db.transaction()?;
+            let mut ids = Vec::new();
+            for route in routes {
+                let id = bulk::add(&tx, &route, auto)?;
+                ids.push(id);
+            }
+            tx.commit()?;
+            Ok(json!({"ids":ids}))
+        }
+        Command::Approve { ids } => {
+            engine::approve_batch(db, &ids)?;
+            Ok(json!({}))
+        }
+        Command::Skip { id, seq, undo } => {
+            engine::skip(db, id, seq, undo)?;
+            Ok(json!({}))
+        }
+        Command::Attach { id, to_id } => {
+            engine::attach(db, id, &to_id)?;
+            Ok(json!({}))
+        }
+        Command::Cancel { id } => {
+            if !bulk::control(db, id, "cancel")? {
+                engine::cancel(db, id)?;
+            }
+            Ok(json!({}))
+        }
+        Command::Schedule { id, hours } => schedule::save(db, id, hours),
+        Command::Schedules => schedule::list(db),
+        Command::Enable { id, enabled } => {
+            schedule::set_enabled(db, id, enabled)?;
+            Ok(json!({}))
+        }
+        Command::SyncNow { id } => {
+            let job = schedule::enqueue(db, Some(id))?
+                .ok_or_else(|| Error("Bật lịch và hoàn tất lần đồng bộ trước.".into()))?;
+            Ok(json!({"id":job}))
+        }
+        Command::Status { before } => {
+            let mut stmt=db.prepare("SELECT j.id,j.route,j.stage,j.message, q.job IS NOT NULL,
+                (SELECT count(*) FROM rows WHERE job=j.id),
+                (SELECT count(*) FROM rows WHERE job=j.id AND dest IS NULL),
+                (SELECT count(*) FROM rows WHERE job=j.id AND dest=''),q.due
+                FROM jobs j LEFT JOIN queue q ON q.job=j.id WHERE j.id<? AND NOT EXISTS(SELECT 1 FROM members WHERE job=j.id) ORDER BY j.id DESC LIMIT 31")?;
+            let mut jobs = Vec::new();
+            let mut cursor = stmt.query([before.unwrap_or(i64::MAX)])?;
+            while let Some(r) = cursor.next()? {
+                let route: Route = serde_json::from_str(&r.get::<_, String>(1)?)?;
+                let id: i64 = r.get(0)?;
+                let batch = if bulk::is_batch(db, id)? {
+                    Some(bulk::stats(db, id)?)
+                } else {
+                    None
+                };
+                jobs.push(json!({"id":id,"route":route,"batch":batch,"stage":r.get::<_,String>(2)?,
+                    "message":r.get::<_,String>(3)?,"active":r.get::<_,bool>(4)?,"total":r.get::<_,i64>(5)?,
+                    "missing":r.get::<_,i64>(6)?,"skipped":r.get::<_,i64>(7)?,"due":r.get::<_,Option<i64>>(8)?}));
+            }
+            let next = if jobs.len() > 30 {
+                jobs.truncate(30);
+                jobs.last().and_then(|v| v["id"].as_i64())
+            } else {
+                None
+            };
+            let active: i64 = db.query_row("SELECT count(*) FROM queue", [], |r| r.get(0))?;
+            let review:i64=db.query_row("SELECT count(*) FROM jobs WHERE stage IN ('review','conflict','new_unknown','uncertain')",[],|r|r.get(0))?;
             let services = [
                 Service::Spotify,
                 Service::Apple,
@@ -137,26 +285,31 @@ async fn run(db: &mut Connection, api: &Api, c: Command) -> Result<Value> {
             ]
             .map(|s| {
                 json!({"service":s,
-                "configured":api.auth.configured(s)})
+                "configured":api.auth.configured(s),"connectable":api.auth.connectable(s)})
             });
-            Ok(json!({"jobs":jobs,"services":services}))
+            Ok(json!({"jobs":jobs,"services":services,"next":next,"active":active,"review":review}))
         }
         Command::Create { route } => Ok(json!({"id":engine::create(db,&route)?})),
-        Command::Job { id, offset } => engine::summary(db, id, offset.max(0)),
+        Command::Job { id, offset } => {
+            if bulk::is_batch(db, id)? {
+                bulk::detail(db, id, offset.max(0))
+            } else {
+                engine::summary(db, id, offset.max(0))
+            }
+        }
         Command::Step { id } => {
             engine::step(db, api, id).await?;
             Ok(json!({"stage":engine::state(db,id)?.1}))
         }
         Command::Apply { id } => {
-            let another:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM jobs WHERE id<>? AND stage IN ('apply','check','recheck','verify'))",[id],|r|r.get(0))?;
-            if another {
-                return fail("Hãy hoàn tất lần ghi đang chạy trước.");
-            }
-            engine::start_apply(db, id)?;
+            engine::approve_batch(db, &[id])?;
             Ok(json!({}))
         }
         Command::Map { id, seq, dest } => {
             engine::map(db, id, seq, &dest)?;
+            if bulk::automatic(db, id)? {
+                bulk::advance(db, id)?;
+            }
             Ok(json!({}))
         }
         Command::Playing => api.playing().await,
@@ -205,9 +358,31 @@ async fn auth(State(app): State<App>, request: Request, next: Next) -> Response 
     }
     next.run(request).await
 }
+#[derive(serde::Deserialize)]
+struct ImportName {
+    name: String,
+}
+async fn upload(
+    State(app): State<App>,
+    Query(q): Query<ImportName>,
+    body: axum::body::Bytes,
+) -> Response {
+    action(State(app), Json(Command::Import { name: q.name, body })).await
+}
 async fn action(State(app): State<App>, Json(c): Json<Command>) -> Response {
     let (tx, rx) = oneshot::channel();
-    if app.tx.try_send((c, tx)).is_err() {
+    let sender = match c {
+        Command::Status { .. }
+        | Command::ImportAll { .. }
+        | Command::Preview { .. }
+        | Command::Inbox { .. }
+        | Command::Job { .. }
+        | Command::Load
+        | Command::Schedules
+        | Command::Export { .. } => &app.ui,
+        _ => &app.tx,
+    };
+    if sender.try_send((c, tx)).is_err() {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({"error":"Server đang bận, thử lại sau."})),
@@ -251,7 +426,8 @@ async fn callback(State(app): State<App>, Query(q): Query<Callback>) -> Response
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }
-async fn background(db: &mut Connection, api: &Api) -> Result<()> {
+async fn background(db: &mut Connection, api: &Api) -> Result<bool> {
+    schedule::enqueue(db, None)?;
     let id: Option<i64> = db
         .query_row(
             "SELECT job FROM queue WHERE due<=unixepoch() ORDER BY due,job LIMIT 1",
@@ -260,9 +436,11 @@ async fn background(db: &mut Connection, api: &Api) -> Result<()> {
         )
         .optional()?;
     let Some(id) = id else {
-        return Ok(());
+        return Ok(false);
     };
-    let result = engine::step(db, api, id).await;
+    let result = engine::step(db, api, id)
+        .await
+        .and_then(|_| bulk::advance(db, id));
     let (route, stage, _) = engine::state(db, id)?;
     let tx = db.transaction()?;
     if let Err(e) = result {
@@ -270,11 +448,14 @@ async fn background(db: &mut Connection, api: &Api) -> Result<()> {
             "UPDATE jobs SET message=? WHERE id=?",
             rusqlite::params![e.0, id],
         )?;
-        let wait = api
-            .auth
-            .remaining(route.target)?
-            .max(api.auth.remaining(route.source)?);
-        if wait > 0 {
+        let service = if matches!(stage.as_str(), "read" | "scan") {
+            route.source
+        } else {
+            route.target
+        };
+        let wait = api.auth.remaining(service)?;
+        let tries:i64=tx.query_row("INSERT INTO retries VALUES(?,1) ON CONFLICT(job) DO UPDATE SET attempts=attempts+1 RETURNING attempts",[id],|r|r.get(0))?;
+        if wait > 0 && tries <= 4 && stage != "new_unknown" {
             tx.execute(
                 "UPDATE queue SET due=unixepoch()+? WHERE job=?",
                 rusqlite::params![wait, id],
@@ -283,15 +464,27 @@ async fn background(db: &mut Connection, api: &Api) -> Result<()> {
             tx.execute("DELETE FROM queue WHERE job=?", [id])?;
         }
     } else {
+        tx.execute("DELETE FROM retries WHERE job=?", [id])?;
         tx.execute("UPDATE jobs SET message='' WHERE id=?", [id])?;
-        if ["review", "conflict", "uncertain", "done"].contains(&stage.as_str()) {
+        if [
+            "listed",
+            "empty",
+            "review",
+            "conflict",
+            "uncertain",
+            "new_unknown",
+            "cancelled",
+            "done",
+        ]
+        .contains(&stage.as_str())
+        {
             tx.execute("DELETE FROM queue WHERE job=?", [id])?;
         } else {
             tx.execute("UPDATE queue SET due=unixepoch() WHERE job=?", [id])?;
         }
     }
     tx.commit()?;
-    Ok(())
+    Ok(true)
 }
 async fn headers(req: Request, next: Next) -> Response<Body> {
     let mut r = next.run(req).await;
@@ -314,12 +507,23 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     engine::init(&db)?;
     let api = Api::new(&dir)?;
     let (tx, mut rx) = mpsc::channel::<Message>(8);
+    let (ui, mut ui_rx) = mpsc::channel::<Message>(16);
+    let mut ui_db = Connection::open(dir.join("music.sqlite3"))?;
+    ui_db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA cache_size=-2048;")?;
     let app = App {
+        ui,
         secret: Arc::new(secret),
         tx,
     };
     let routes = Router::new()
-        .route("/api", post(action))
+        .route(
+            "/api",
+            post(action).layer(DefaultBodyLimit::max(256 * 1024)),
+        )
+        .route(
+            "/import",
+            post(upload).layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
+        )
         .route_layer(middleware::from_fn_with_state(app.clone(), auth))
         .route(
             "/",
@@ -343,28 +547,45 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
                 )
             }),
         )
+        .route(
+            "/cover.svg",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "image/svg+xml")],
+                    include_str!("../web/cover.svg"),
+                )
+            }),
+        )
         .route("/oauth/callback", get(callback))
         .route("/healthz", get(|| async { "ok" }))
-        .layer(DefaultBodyLimit::max(16384))
         .layer(middleware::from_fn(headers))
         .with_state(app);
     let host = env::var("HOST").unwrap_or_else(|_| "0.0.0.0".into());
     let port: u16 = env::var("PORT").unwrap_or_else(|_| "8080".into()).parse()?;
     let listener = tokio::net::TcpListener::bind((host.as_str(), port)).await?;
     eprintln!("Seamless Music listening on {}", listener.local_addr()?);
-    let actor = async move {
-        let mut tick = tokio::time::interval(std::time::Duration::from_millis(300));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Reads and new queue submissions stay responsive during provider I/O.
+    // Mutations of existing jobs stay serialized with the network worker.
+    let foreground = async {
+        while let Some((cmd, reply)) = ui_rx.recv().await {
+            let _ = reply.send(run(&mut ui_db, &api, cmd).await);
+        }
+    };
+    let actor = async {
+        // Drain ready work immediately. Only idle workers sleep.
+        let mut busy = false;
         loop {
             tokio::select! {
                 cmd=rx.recv()=>{let Some((cmd,reply))=cmd else {break;};
-                    let _=reply.send(run(&mut db,&api,cmd).await);
+                    let _=reply.send(run(&mut db,&api,cmd).await);busy=true;
                 }
-                _=tick.tick()=>{if let Err(e)=background(&mut db,&api).await {eprintln!("Worker: {e}");}}
+                _=async {if busy {tokio::task::yield_now().await} else {tokio::time::sleep(std::time::Duration::from_millis(350)).await}}=>{
+                    busy=background(&mut db,&api).await.unwrap_or_else(|e| {eprintln!("Worker: {e}");false});
+                }
             }
         }
     };
-    tokio::select! {result=axum::serve(listener,routes).into_future()=>result?, _=actor=>()}
+    tokio::select! {result=axum::serve(listener,routes).into_future()=>result?, _=actor=>(),_=foreground=>()}
     Ok(())
 }
 use std::future::IntoFuture;

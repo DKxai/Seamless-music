@@ -1,19 +1,150 @@
-<!doctype html><html lang="vi"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="theme-color" content="#161c26"><title>Seamless Music</title><link rel="stylesheet" href="/app.css"><script src="/app.js" type="module"></script></head>
-<body><header><div class="brand"><i aria-hidden="true">≋</i> Seamless Music</div><button id="logout" hidden>Khóa phiên</button></header><main>
-<section id="login"><h1>Thư viện của bạn</h1><p>Dùng khóa truy cập riêng của server để mở phiên nghe.</p>
-<form id="sign"><label>Khóa truy cập<input type="password" id="key" autocomplete="current-password" required></label><button class="primary">Mở thư viện</button></form></section>
-<div id="desk" hidden><nav aria-label="Chế độ"><button id="tabplay" aria-pressed="true">Nghe tiếp</button><button id="tabsync" aria-pressed="false">Đồng bộ thư viện</button></nav>
-<section id="play"><h1>Nghe tiếp</h1><p>Lưu bản thu và mốc thời gian để mở trên dịch vụ khác.</p>
-<form id="discover"><label>Liên kết bài hát<input id="share" type="url" required placeholder="https://…"></label><button>Tìm trên bốn dịch vụ</button><p>Gửi liên kết bài hát đến Songlink để tìm bản tương ứng. Kiểm tra kết quả rồi lưu mốc nghe.</p></form><button id="capture">Lấy bài từ Spotify</button><form id="marker"><div class="grid"><label>Tên bài<input id="title" required></label><label>Nghệ sĩ<input id="artist"></label></div>
-<div class="grid"><label>Vị trí (phút:giây)<input id="time" value="0:00" required pattern="[0-9]+:[0-5][0-9]"></label><label>ISRC nếu biết<input id="isrc" maxlength="12"></label></div>
-<button class="primary">Lưu mốc nghe</button></form><div id="destinations"></div></section>
-<section id="sync" hidden><h1>Đồng bộ thư viện</h1><p>Chọn bộ sưu tập, xem các bản ghép rồi xác nhận ghi vào tài khoản đích.</p>
-<div id="services"></div><div class="actions" id="accounts"></div><form id="transfer"><div class="grid"><label>Dịch vụ nguồn<select id="source"></select></label><label>Dịch vụ đích<select id="target"></select></label></div>
-<label>Bộ sưu tập<select id="kind"><option value="playlist">Playlist của tôi</option><option value="likes">Bài hát yêu thích</option><option value="artists">Nghệ sĩ yêu thích</option></select></label>
-<p id="channel" hidden>YouTube dùng lượt thích video và đăng ký kênh. Hãy kiểm tra từng kênh trước khi chuyển.</p>
-<div class="grid" id="ids"><label>ID playlist nguồn<input id="fromid" required></label><label>ID playlist đích<input id="toid" required></label></div>
-<button class="primary">Tạo bản xem trước</button></form><h2>Lần chuyển gần đây</h2><div id="jobs"></div><article id="review" hidden>
-<h2 id="jobname"></h2><p id="counts"></p><div class="actions"><button id="advance">Tiếp tục</button><button id="pause" hidden>Tạm dừng</button><button id="apply" class="primary" hidden>Xác nhận ghi</button></div>
-<div id="rows"></div><div class="actions"><button id="prev">Trang trước</button><button id="next">Trang sau</button></div></article></section></div>
-<p id="notice" role="status" aria-live="polite"></p></main></body></html>
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#f8f7f3">
+  <title>Seamless Music</title>
+  <link rel="stylesheet" href="/app.css">
+  <script src="/app.js" type="module"></script>
+</head>
+<body>
+  <main id="login">
+    <section class="intro">
+      <div class="brand"></div>
+      <img src="/cover.svg" alt="">
+      <h1>Mang nhạc theo bạn.</h1>
+      <p>Chuyển playlist, đồng bộ bài mới và nghe tiếp trên dịch vụ bạn thích.</p>
+      <div class="logos" id="supported"></div>
+    </section>
+    <section class="sign-in">
+      <form id="sign">
+        <div class="iconbox" data-icon="lock"></div>
+        <h2>Mở thư viện</h2>
+        <p>Nhập khóa truy cập của máy chủ Seamless Music.</p>
+        <label for="key">Khóa truy cập</label>
+        <div class="input-icon"><input type="password" id="key" autocomplete="current-password" placeholder="APP_KEY" required>
+          <button type="button" id="reveal" class="bare" data-icon="eye" aria-label="Hiện khóa"></button>
+        </div>
+        <button class="primary wide">Vào thư viện <span data-icon="right"></span></button>
+        <p id="login-error" role="alert"></p>
+        <details><summary>Lấy khóa ở đâu?</summary>
+          <p>Khóa là giá trị APP_KEY bạn đã đặt khi chạy máy chủ. Trình duyệt chỉ giữ khóa trong bộ nhớ đến khi bạn tải lại hoặc khóa phiên.</p>
+        </details>
+      </form>
+    </section>
+  </main>
+  <div id="desk" hidden>
+    <aside>
+      <div class="brand"></div>
+      <nav aria-label="Điều hướng chính">
+        <button data-page="transfer"><span data-icon="swap"></span>Chuyển nhạc</button>
+        <button data-page="jobs"><span data-icon="layers"></span>Hoạt động<span id="badge" hidden></span></button>
+        <button data-page="schedules"><span data-icon="sync"></span>Đồng bộ</button>
+        <button data-page="play"><span data-icon="play"></span>Nghe tiếp</button>
+        <button data-page="accounts"><span data-icon="link"></span>Kết nối</button>
+      </nav>
+      <div id="side-status"></div>
+      <button id="logout" class="bare" aria-label="Khóa phiên"><span data-icon="lock"></span><span>Khóa phiên</span></button>
+    </aside>
+    <main class="content">
+      <section id="transfer">
+        <div class="banner">
+          <div><h1>Chuyển nhạc</h1><p>Mang toàn bộ playlist và bài yêu thích sang dịch vụ khác chỉ với một lần nhập.</p></div>
+          <img src="/cover.svg" alt="">
+        </div>
+        <div class="toolbar">
+          <div class="tabs" id="kinds" role="group" aria-label="Bộ sưu tập">
+            <button data-kind="all" aria-pressed="true">Tất cả</button>
+            <button data-kind="playlist" aria-pressed="false">Playlist</button>
+            <button data-kind="likes" aria-pressed="false">Bài yêu thích</button>
+            <button data-kind="artists" aria-pressed="false">Nghệ sĩ</button>
+          </div>
+          <button class="bare" id="manage"><span data-icon="link"></span>Kết nối dịch vụ</button>
+        </div>
+        <form id="route">
+          <div class="panels">
+            <section class="panel">
+              <h2><span class="step">1</span>Nguồn</h2>
+              <div id="source" class="providers" role="group" aria-label="Nguồn"></div>
+              <div id="source-body"></div>
+            </section>
+            <button type="button" id="swap" aria-label="Đổi nguồn và đích" title="Đổi nguồn và đích" data-icon="swap"></button>
+            <section class="panel">
+              <h2><span class="step">2</span>Đích đến</h2>
+              <div id="target" class="providers" role="group" aria-label="Đích đến"></div>
+              <div id="target-body"></div>
+            </section>
+          </div>
+          <div class="submit-bar">
+            <div><strong id="summary"></strong><small id="summary-detail"></small></div>
+            <button type="button" id="preview" class="secondary">Xem trước</button>
+            <button class="primary" id="start">Nhập tất cả <span data-icon="right"></span></button>
+          </div>
+        </form>
+      </section>
+      <section id="jobs" hidden>
+        <div class="heading"><div><h1>Hoạt động</h1><p id="activity-stats"></p></div>
+          <button class="secondary" id="refresh"><span data-icon="sync"></span>Làm mới</button>
+        </div>
+        <div id="jobs-list"></div>
+        <div class="actions" id="pages"></div>
+      </section>
+      <section id="inbox" hidden>
+        <button class="bare" id="inbox-back"><span data-icon="left"></span>Hoạt động</button>
+        <div class="heading"><div><h1>Cần ghép bài</h1><p>Kiểm tra các bản thu chưa chắc chắn trong mọi playlist. Lần nhập tự động sẽ tiếp tục khi ghép đủ bài.</p></div></div>
+        <div id="inbox-list"></div>
+      </section>
+      <section id="review" hidden>
+        <button class="bare" id="back"><span data-icon="left"></span>Hoạt động</button>
+        <article id="job"></article>
+      </section>
+      <section id="schedules" hidden>
+        <div class="heading"><div><h1>Đồng bộ</h1><p>Tự động thêm bài mới ở cuối playlist nguồn. Nếu thứ tự thay đổi, bạn sẽ được yêu cầu kiểm tra.</p></div></div>
+        <div id="schedule-list"></div>
+      </section>
+      <section id="play" hidden>
+        <div class="banner">
+          <div><h1>Nghe tiếp</h1><p>Đánh dấu đúng bản thu và thời điểm bạn muốn quay lại.</p></div>
+          <img src="/cover.svg" alt="">
+        </div>
+        <div class="panels">
+          <section class="panel">
+            <h2>Bản thu</h2>
+            <form id="discover">
+              <label for="share">Liên kết bài hát</label>
+              <div class="paired"><input id="share" type="url" required placeholder="https://…"><button class="secondary">Tìm bài</button></div>
+              <small>Khi bạn tìm bài, liên kết được gửi đến Songlink để tra các dịch vụ khác.</small>
+            </form>
+            <button id="capture" class="secondary wide">Lấy bài đang phát trên Spotify</button>
+            <form id="marker">
+              <label>Tên bài<input id="title" required></label>
+              <label>Nghệ sĩ<input id="artist"></label>
+              <div class="grid">
+                <label>Phút và giây<input id="time" value="0:00" required pattern="[0-9]+:[0-5][0-9]"></label>
+                <label>ISRC (nếu có)<input id="isrc" maxlength="16"></label>
+              </div>
+              <button class="primary wide">Lưu mốc nghe</button>
+            </form>
+          </section>
+          <section class="panel" id="destinations"></section>
+        </div>
+      </section>
+      <section id="accounts" hidden>
+        <div class="heading"><div><h1>Kết nối dịch vụ</h1><p>Quản lý các tài khoản cho thư viện cá nhân.</p></div>
+          <button class="secondary" id="check-accounts"><span data-icon="sync"></span>Kiểm tra lại</button>
+        </div>
+        <div id="services"></div>
+      </section>
+    </main>
+  </div>
+  <dialog id="dialog" aria-labelledby="dialog-title">
+    <form method="dialog" id="dialog-form">
+      <h2 id="dialog-title"></h2>
+      <div id="dialog-body"></div>
+      <div class="actions"><button value="cancel" formnovalidate>Hủy</button><button value="yes" class="primary" id="confirm">Xác nhận</button></div>
+    </form>
+  </dialog>
+  <div id="notice" role="status" aria-live="polite" hidden></div>
+</body>
+</html>

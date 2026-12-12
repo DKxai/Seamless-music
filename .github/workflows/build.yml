@@ -7,15 +7,18 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - run: cargo test --all-targets
-      - run: cargo build --release
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked --all-targets
+      - run: node --test tests/web_controls.mjs
+      - run: sh distribution/package.sh
       - run: python3 tests/server_smoke.py target/release/seamless-music
+      - run: python3 tests/bulk_smoke.py target/release/seamless-music
       - uses: actions/upload-artifact@v4
         with:
           name: seamless-linux-x86_64
           path: |
-            target/release/seamless-music
-            Cargo.lock
+            target/Seamless-Music-linux-x86_64.zip
   android:
     runs-on: ubuntu-24.04
     steps:
